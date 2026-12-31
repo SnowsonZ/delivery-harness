@@ -17,10 +17,13 @@
 from __future__ import annotations
 
 import argparse
+import os
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 from engine.core import events
@@ -47,6 +50,39 @@ def _restore_base(judged: str, base: str, worktree: Path, cwd: Path) -> None:
 TAMPERED = 3
 
 
+def _prepare_runtime(base: str, worktree: Path, cwd: Path) -> None:
+    """仅按可信 base 的运行时配置，在临时树中复用当前验收解释器。"""
+    raw = git("show", f"{base}:.harness/config/checks.toml", cwd=cwd, check=False, isolate=True)
+    configured = tomllib.loads(raw).get("runtime", {}).get("python") if raw else None
+    if configured is None:
+        return
+    if not isinstance(configured, str) or not configured:
+        raise RuntimeError("base-tests 运行时必须是非空相对路径")
+    relative = Path(configured)
+    if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+        raise RuntimeError("base-tests 运行时必须是工作树内的相对路径")
+    target = worktree
+    for part in relative.parts:
+        target = target / part
+        if target.is_symlink():
+            raise RuntimeError("base-tests 运行时不得经过符号链接")
+    if target.exists():
+        return  # 不覆盖 head 已有文件；原有行为仍由 base 测试判定。
+    # base 中已跟踪的文件（含父路径非目录）若被 head 删除，不得合成替代品掩盖回归。
+    for index in range(1, len(relative.parts) + 1):
+        path = Path(*relative.parts[:index]).as_posix()
+        entry = git("ls-tree", "-z", "--full-tree", base, "--", f":(literal){path}", cwd=cwd, isolate=True)
+        if entry and (index == len(relative.parts) or not entry.startswith("040000 tree ")):
+            return
+    if os.name != "posix":
+        raise RuntimeError("base-tests 运行时缺失，当前平台不支持自动创建 POSIX 启动器")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # 直接调用当前运行判定器的解释器，保留其已安装依赖和 venv；不复制依赖、不启用回退。
+    with target.open("x", encoding="utf-8") as handle:
+        handle.write(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+    target.chmod(0o700)
+
+
 def run(base: str, head: str = "HEAD", cwd: Path = ROOT) -> tuple[bool, bool, str]:
     """返回 (base 测试是否通过, 是否强制要求通过, 摘要)。测试框架被篡改时强制要求通过。"""
     if not git("ls-tree", "-r", "--name-only", base, "--", "tests", cwd=cwd).strip():
@@ -58,6 +94,7 @@ def run(base: str, head: str = "HEAD", cwd: Path = ROOT) -> tuple[bool, bool, st
         git("worktree", "add", "--detach", str(worktree), head, cwd=cwd, isolate=True)
         for judged in JUDGE_INPUTS:
             _restore_base(judged, base, worktree, cwd)
+        _prepare_runtime(base, worktree, cwd)
         completed = subprocess.run(
             [sys.executable, "-W", "error::ResourceWarning", str(RUNNER)],
             cwd=worktree,
